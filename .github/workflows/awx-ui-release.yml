@@ -1,0 +1,57 @@
+name: AWX UI Patch & Build Verification
+
+on:
+  push:
+    branches:
+      - 'release/*'
+    tags:
+      - '20*'
+
+permissions:
+  contents: write
+
+jobs:
+  patch-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install dependencies (clean lockfile)
+        run: npm ci --no-audit --no-fund
+
+      - name: Audit before patching
+        run: npm audit --omit=dev || true
+
+      - name: Apply safe non-breaking npm audit fixes
+        if: startsWith(github.ref, 'refs/heads/release/') && !contains(github.event.head_commit.message, '[skip-audit-fix]')
+        run: |
+          npm audit fix --no-fund || true
+          npm audit --omit=dev || true
+
+      - name: Verify AWX UI production build
+        run: |
+          PRODUCT=AWX PUBLIC_PATH=/static/awx/ ROUTE_PREFIX=/ npm run build:awx
+          test -f build/awx/index.html
+          ls -lh build/awx/
+
+      - name: Commit patched lockfile back to release branch
+        if: startsWith(github.ref, 'refs/heads/release/') && !contains(github.event.head_commit.message, '[skip-audit-fix]')
+        run: |
+          if ! git diff --quiet package.json package-lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json package-lock.json
+            git commit -m "chore(security): apply safe npm audit fixes [skip-audit-fix]"
+            git push origin HEAD:${GITHUB_REF_NAME}
+          else
+            echo "No lockfile changes produced by npm audit fix."
+          fi
