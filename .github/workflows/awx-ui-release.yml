@@ -10,6 +10,9 @@ on:
 permissions:
   contents: write
 
+env:
+  NODE_OPTIONS: '--max-old-space-size=4096'
+
 jobs:
   patch-and-verify:
     runs-on: ubuntu-latest
@@ -28,19 +31,42 @@ jobs:
       - name: Install dependencies (clean lockfile)
         run: npm ci --no-audit --no-fund
 
-      - name: Audit before patching
-        run: npm audit --omit=dev || true
-
-      - name: Apply safe non-breaking npm audit fixes
+      - name: Patch dependencies and verify AWX UI production build
         if: startsWith(github.ref, 'refs/heads/release/') && !contains(github.event.head_commit.message, '[skip-audit-fix]')
         run: |
-          npm audit fix --no-fund || true
-          npm audit --omit=dev || true
+          set -euo pipefail
 
-      - name: Verify AWX UI production build
-        run: |
-          PRODUCT=AWX PUBLIC_PATH=/static/awx/ ROUTE_PREFIX=/ npm run build:awx
-          test -f build/awx/index.html
+          build_ui() {
+            rm -rf build/awx
+            PRODUCT=AWX PUBLIC_PATH=/static/awx/ ROUTE_PREFIX=/ npm run build:awx 2>&1 | tee /tmp/ui-build.log
+            test -f build/awx/index.html
+          }
+
+          echo "=== Attempting full safe npm audit fix ==="
+          npm audit fix --no-fund || true
+          if build_ui; then
+            echo "PATCH_MODE=full-audit-fix" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Full npm audit fix broke build; last lines: $(tail -n 15 /tmp/ui-build.log | tr '\n' ' ')"
+            git checkout -- package.json package-lock.json
+            npm ci --no-audit --no-fund
+            echo "=== Attempting runtime-only (omit=dev) npm audit fix ==="
+            npm audit fix --omit=dev --no-fund || true
+            if build_ui; then
+              echo "PATCH_MODE=runtime-audit-fix" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Runtime npm audit fix broke build; last lines: $(tail -n 15 /tmp/ui-build.log | tr '\n' ' ')"
+              git checkout -- package.json package-lock.json
+              npm ci --no-audit --no-fund
+              echo "=== Falling back to clean baseline build ==="
+              if build_ui; then
+                echo "PATCH_MODE=baseline" >> "$GITHUB_ENV"
+              else
+                echo "::error::Baseline build failed: $(tail -n 20 /tmp/ui-build.log | tr '\n' ' ')"
+                exit 1
+              fi
+            fi
+          fi
           ls -lh build/awx/
 
       - name: Commit patched lockfile back to release branch
@@ -50,8 +76,15 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add package.json package-lock.json
-            git commit -m "chore(security): apply safe npm audit fixes [skip-audit-fix]"
+            git commit -m "chore(security): apply safe npm audit fixes (${PATCH_MODE}) [skip-audit-fix]"
             git push origin HEAD:${GITHUB_REF_NAME}
           else
-            echo "No lockfile changes produced by npm audit fix."
+            echo "No lockfile changes produced (mode: ${PATCH_MODE})."
           fi
+
+      - name: Verify tagged / final AWX UI build
+        if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[skip-audit-fix]')
+        run: |
+          PRODUCT=AWX PUBLIC_PATH=/static/awx/ ROUTE_PREFIX=/ npm run build:awx
+          test -f build/awx/index.html
+          ls -lh build/awx/
